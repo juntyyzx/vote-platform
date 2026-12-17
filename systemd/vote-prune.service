@@ -1,0 +1,6 @@
+[Unit]
+Description=Keep only 7 newest vote backups
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vote-prune.sh

@@ -1,0 +1,282 @@
+---
+- name: Prepare backup SSH key on app01
+  hosts: app
+  become: true
+  tasks:
+    - name: Ensure rsync is installed on app01
+      ansible.builtin.apt:
+        name: rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure /root/.ssh exists
+      ansible.builtin.file:
+        path: /root/.ssh
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Generate backup SSH keypair if missing
+      ansible.builtin.command:
+        cmd: ssh-keygen -t ed25519 -N "" -C "root@app01" -f /root/.ssh/id_backup
+        creates: /root/.ssh/id_backup
+
+    - name: Read app01 backup public key
+      ansible.builtin.slurp:
+        src: /root/.ssh/id_backup.pub
+      register: app_backup_pubkey
+
+- name: Configure backup01 host
+  hosts: backup
+  become: true
+  handlers:
+    - name: Reload systemd on backup01
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+  tasks:
+    - name: Ensure rsync is installed on backup01
+      ansible.builtin.apt:
+        name: rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure vbackup user exists
+      ansible.builtin.user:
+        name: vbackup
+        home: /srv/backups
+        shell: /bin/bash
+        create_home: true
+        state: present
+
+    - name: Ensure backup directories exist
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: vbackup
+        group: vbackup
+        mode: "{{ item.mode }}"
+      loop:
+        - path: /srv/backups
+          mode: "0755"
+        - path: /srv/backups/.ssh
+          mode: "0700"
+        - path: /srv/backups/vote
+          mode: "0755"
+
+    - name: Configure restricted rrsync authorized_keys for vbackup
+      ansible.builtin.copy:
+        dest: /srv/backups/.ssh/authorized_keys
+        owner: vbackup
+        group: vbackup
+        mode: "0600"
+        content: >
+          command="/usr/bin/rrsync /srv/backups",restrict
+          {{ (hostvars['app01']['app_backup_pubkey']['content'] | b64decode).strip() }}
+
+    - name: Install vote-prune.sh script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../scripts/vote-prune.sh"
+        dest: /usr/local/sbin/vote-prune.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install vote-prune systemd units
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../systemd/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - vote-prune.service
+        - vote-prune.timer
+      notify: Reload systemd on backup01
+
+    - name: Flush handlers before enabling vote-prune.timer
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start vote-prune.timer
+      ansible.builtin.systemd:
+        name: vote-prune.timer
+        enabled: true
+        state: started
+
+- name: Configure app01 host and Vote stack
+  hosts: app
+  become: true
+  vars:
+    app_user: app01
+  handlers:
+    - name: Reload systemd on app01
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Reload nginx in compose stack
+      ansible.builtin.command:
+        cmd: docker compose exec -T nginx nginx -s reload
+        chdir: /opt/vote
+      changed_when: true
+
+  tasks:
+    - name: Ensure backup01 entry exists in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\sbackup01$'
+        line: 192.168.56.20 backup01
+        state: present
+
+    - name: Check if backup01 host key is in root known_hosts
+      ansible.builtin.command:
+        cmd: ssh-keygen -F backup01 -f /root/.ssh/known_hosts
+      register: backup_known_hosts
+      changed_when: false
+      failed_when: false
+
+    - name: Add backup01 host key to root known_hosts
+      ansible.builtin.shell:
+        cmd: set -o pipefail && ssh-keyscan -H backup01 >> /root/.ssh/known_hosts
+        executable: /bin/bash
+      when: backup_known_hosts.rc != 0
+      changed_when: true
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - lvm2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure /etc/apt/keyrings exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Detect dpkg architecture
+      ansible.builtin.command:
+        cmd: dpkg --print-architecture
+      register: dpkg_arch
+      changed_when: false
+
+    - name: Add Docker APT repository
+      ansible.builtin.apt_repository:
+        filename: docker
+        repo: >-
+          deb [arch={{ dpkg_arch.stdout }}
+          signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/ubuntu
+          {{ ansible_distribution_release }} stable
+        state: present
+
+    - name: Install Docker packages
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure Docker service is enabled and running
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Ensure app01 user is in docker group
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        groups: docker
+        append: true
+
+    - name: Ensure /opt/vote directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0755"
+      loop:
+        - /opt/vote
+        - /opt/vote/nginx
+
+    - name: Ensure /srv/pgdata/data directory exists
+      ansible.builtin.file:
+        path: /srv/pgdata/data
+        state: directory
+
+    - name: Deploy compose.yaml
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../compose.yaml"
+        dest: /opt/vote/compose.yaml
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0644"
+
+    - name: Deploy nginx default.conf
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../nginx/default.conf"
+        dest: /opt/vote/nginx/default.conf
+        owner: "{{ app_user }}"
+        group: "{{ app_user }}"
+        mode: "0644"
+      notify: Reload nginx in compose stack
+
+    - name: Install backup and restore scripts
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../scripts/{{ item }}"
+        dest: "/usr/local/sbin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - vote-backup.sh
+        - vote-restore.sh
+
+    - name: Install vote-backup systemd units
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../systemd/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - vote-backup.service
+        - vote-backup.timer
+      notify: Reload systemd on app01
+
+    - name: Flush handlers before enabling vote-backup.timer
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start vote-backup.timer
+      ansible.builtin.systemd:
+        name: vote-backup.timer
+        enabled: true
+        state: started
+
+    - name: Ensure Vote Docker Compose stack is running
+      ansible.builtin.command:
+        cmd: docker compose up -d --remove-orphans
+        chdir: /opt/vote
+      register: compose_up
+      changed_when: >-
+        (compose_up.stdout ~ compose_up.stderr)
+        is search('Created|Started|Recreated|Starting|Recreating')

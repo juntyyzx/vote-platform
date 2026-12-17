@@ -1,0 +1,32 @@
+---
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install lint tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y yamllint shellcheck ansible-core
+
+      - name: Run yamllint
+        run: yamllint -c .yamllint.yml .
+
+      - name: Run shellcheck
+        run: shellcheck scripts/*.sh
+
+      - name: Validate Docker Compose config
+        run: docker compose -f compose.yaml config -q
+
+      - name: Ansible syntax check
+        run: ansible-playbook -i ansible/inventory.ini ansible/site.yml --syntax-check
